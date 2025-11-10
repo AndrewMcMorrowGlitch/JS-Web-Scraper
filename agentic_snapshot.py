@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 import time
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -23,6 +24,11 @@ def build_argparser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="Optional output file path; defaults to stdout",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Write a cleaned, minimal YAML/JSON snapshot (trimmed network and affordances)",
     )
     parser.add_argument(
         "--max-clicks",
@@ -350,6 +356,51 @@ def assemble_output(url: str, affordances: Dict[str, Any], network_events: List[
     return output
 
 
+def compact_result(full: Dict[str, Any]) -> Dict[str, Any]:
+    # Minimal view: keep url, entities, actions (trimmed), react summary, affordance counts, and simplified network
+    actions_min: List[Dict[str, Any]] = []
+    for a in full.get("actions", []):
+        actions_min.append({
+            "name": a.get("name"),
+            "type": a.get("type"),
+            "selector": a.get("selector"),
+            "inputs": a.get("inputs", []),
+            "endpoint": a.get("endpoint"),
+            "method": a.get("method"),
+        })
+
+    aff = full.get("affordances", {})
+    affordances_summary = {
+        "buttons": len(aff.get("buttons", [])),
+        "links": len(aff.get("links", [])),
+        "interactive": len(aff.get("interactive", [])),
+        "forms": len(aff.get("forms", [])),
+    }
+
+    # Unique network endpoints (method + url), drop headers/postData
+    seen = set()
+    network_min: List[Dict[str, Any]] = []
+    for ev in full.get("network", []):
+        key = (ev.get("method"), ev.get("url"))
+        if key in seen:
+            continue
+        seen.add(key)
+        network_min.append({
+            "method": ev.get("method"),
+            "url": ev.get("url"),
+            "type": ev.get("resourceType"),
+        })
+
+    return {
+        "url": full.get("url"),
+        "entities": full.get("entities", []),
+        "actions": actions_min,
+        "react": full.get("react", {}),
+        "affordances_summary": affordances_summary,
+        "network": network_min,
+    }
+
+
 def main():
     parser = build_argparser()
     args = parser.parse_args()
@@ -447,7 +498,8 @@ def main():
         affordances["forms"] = by_selector(affordances.get("forms", []) + affordances_post.get("forms", []))
 
         log("Assembling output")
-        result = assemble_output(args.url, affordances, network_events)
+        result_full = assemble_output(args.url, affordances, network_events)
+        result = compact_result(result_full) if args.compact else result_full
         log(
             "Output: actions=%d entities=%d network=%d" % (
                 len(result.get("actions", [])),
@@ -461,10 +513,26 @@ def main():
         else:
             payload = yaml.safe_dump(result, sort_keys=False, allow_unicode=True)
 
+        # Auto-save file for compact mode when no output path provided
+        auto_path: Optional[str] = None
         if args.output:
-            log(f"Writing output to {args.output}")
-            with open(args.output, "w", encoding="utf-8") as f:
+            out_path = args.output
+        elif args.compact:
+            host = urlsplit(args.url).netloc or "page"
+            ext = "json" if args.format == "json" else "yaml"
+            auto_path = f"snapshot_{host}.{ext}"
+            out_path = auto_path
+        else:
+            out_path = None
+
+        if out_path:
+            log(f"Writing output to {out_path}")
+            with open(out_path, "w", encoding="utf-8") as f:
                 f.write(payload)
+            # Also echo to stdout when not explicitly requested
+            if auto_path:
+                log("Writing output to stdout")
+                print(payload)
         else:
             log("Writing output to stdout")
             print(payload)
