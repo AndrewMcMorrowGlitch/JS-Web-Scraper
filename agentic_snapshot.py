@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+import time
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -46,6 +47,11 @@ def build_argparser() -> argparse.ArgumentParser:
         help="Run browser in headed mode (overrides --headless)",
     )
     return parser
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def safe_text(el) -> str:
@@ -189,6 +195,7 @@ def attempt_interactions(page: Page, max_clicks: int, timeout_ms: int) -> int:
     # Try clicking visible buttons first, then links with same-origin hrefs.
     # Use locator to ensure element is attached and visible.
     try:
+        log(f"Attempting up to {max_clicks} button clicks")
         for sel in ["button", "[role='button']", "input[type='submit']"]:
             if clicks >= max_clicks:
                 break
@@ -198,18 +205,23 @@ def attempt_interactions(page: Page, max_clicks: int, timeout_ms: int) -> int:
                 try:
                     el = locator.nth(i)
                     if el.is_visible():
+                        log(f"Clicking {sel} index {i}")
                         el.click(timeout=timeout_ms)
                         page.wait_for_load_state("networkidle", timeout=timeout_ms)
+                        log("Post-click network idle")
                         clicks += 1
                 except Exception:
+                    log(f"Failed to click {sel} index {i}")
                     pass
                 if clicks >= max_clicks:
                     break
     except Exception:
+        log("Error while clicking buttons")
         pass
 
     if clicks < max_clicks:
         try:
+            log(f"Attempting up to {max_clicks - clicks} link clicks")
             locator = page.locator("a[href]")
             count = locator.count()
             origin = page.url.split("/")[2] if "//" in page.url else None
@@ -229,20 +241,25 @@ def attempt_interactions(page: Page, max_clicks: int, timeout_ms: int) -> int:
                         continue
                     # Click and wait, then navigate back if we left origin
                     prev_url = page.url
+                    log(f"Clicking link href={href}")
                     el.click(timeout=timeout_ms)
                     page.wait_for_load_state("networkidle", timeout=timeout_ms)
                     new_url = page.url
                     # If navigation went far away, go back once
                     if origin and ("//" in new_url) and (new_url.split("/")[2] != origin):
                         try:
+                            log("Navigated off-origin; going back")
                             page.go_back(timeout=timeout_ms)
                             page.wait_for_load_state("networkidle", timeout=timeout_ms)
                         except Exception:
+                            log("Failed to go back after off-origin nav")
                             pass
                     clicks += 1
                 except Exception:
+                    log("Failed to click link")
                     continue
         except Exception:
+            log("Error while clicking links")
             pass
 
     return clicks
@@ -350,6 +367,10 @@ def main():
             resource_type = None
         if resource_type not in ("xhr", "fetch"):
             return
+        try:
+            log(f"NETWORK {req.method} {req.url}")
+        except Exception:
+            pass
         ev = {
             "url": req.url,
             "method": req.method,
@@ -368,22 +389,45 @@ def main():
         network_events.append(ev)
 
     with sync_playwright() as p:
+        log(f"Launching Chromium ({'headed' if not headless else 'headless'})")
         browser: Browser = p.chromium.launch(headless=headless)
         context = browser.new_context()
         page: Page = context.new_page()
         page.set_default_timeout(args.timeout_ms)
         page.on("request", on_request)
 
+        log(f"Navigating to {args.url} (waiting for networkidle)")
         page.goto(args.url, wait_until="networkidle")
+        log(f"Navigation complete: {page.url}")
 
         # Collect affordances before interactions
+        log("Collecting affordances (pre interactions)")
         affordances = collect_affordances(page)
+        log(
+            "Pre: buttons=%d links=%d interactive=%d forms=%d" % (
+                len(affordances.get("buttons", [])),
+                len(affordances.get("links", [])),
+                len(affordances.get("interactive", [])),
+                len(affordances.get("forms", [])),
+            )
+        )
 
         # Attempt a few safe interactions to surface network requests
-        attempt_interactions(page, max_clicks=args.max_clicks, timeout_ms=args.timeout_ms)
+        log("Attempting interactions to surface network requests")
+        clicks = attempt_interactions(page, max_clicks=args.max_clicks, timeout_ms=args.timeout_ms)
+        log(f"Interactions complete; clicks performed: {clicks}")
 
         # Collect again after interactions (in case DOM changed)
+        log("Collecting affordances (post interactions)")
         affordances_post = collect_affordances(page)
+        log(
+            "Post: buttons=%d links=%d interactive=%d forms=%d" % (
+                len(affordances_post.get("buttons", [])),
+                len(affordances_post.get("links", [])),
+                len(affordances_post.get("interactive", [])),
+                len(affordances_post.get("forms", [])),
+            )
+        )
         # Merge forms/buttons/links ensuring uniqueness by selector
         def by_selector(items):
             seen = set()
@@ -402,7 +446,15 @@ def main():
         affordances["interactive"] = by_selector(affordances.get("interactive", []) + affordances_post.get("interactive", []))
         affordances["forms"] = by_selector(affordances.get("forms", []) + affordances_post.get("forms", []))
 
+        log("Assembling output")
         result = assemble_output(args.url, affordances, network_events)
+        log(
+            "Output: actions=%d entities=%d network=%d" % (
+                len(result.get("actions", [])),
+                len(result.get("entities", [])),
+                len(result.get("network", [])),
+            )
+        )
 
         if args.format == "json":
             payload = json.dumps(result, indent=2)
@@ -410,14 +462,18 @@ def main():
             payload = yaml.safe_dump(result, sort_keys=False, allow_unicode=True)
 
         if args.output:
+            log(f"Writing output to {args.output}")
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(payload)
         else:
+            log("Writing output to stdout")
             print(payload)
 
         try:
+            log("Closing browser")
             browser.close()
         except Exception:
+            log("Failed to close browser cleanly")
             pass
 
 
